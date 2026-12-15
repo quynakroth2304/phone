@@ -1,0 +1,7 @@
+.git
+.gitmodules
+site
+unkernel
+local-data
+wasmdroid-main
+*.log

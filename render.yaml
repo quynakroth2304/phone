@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: wasmdroid
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: starter
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: BIND_HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: 10000
+    disk:
+      name: wasmdroid-data
+      mountPath: /app/local-data
+      sizeGB: 2

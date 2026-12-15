@@ -1,0 +1,11 @@
+site/dist
+logs/
+node_modules/
+*.log
+*.pid
+local/stop.now
+# the inputs folders (images and snapshot sets stay out of git)
+image/
+set/
+# local/run.mjs's downloads
+local-data/

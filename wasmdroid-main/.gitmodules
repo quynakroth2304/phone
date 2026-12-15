@@ -1,0 +1,4 @@
+[submodule "unkernel"]
+	path = unkernel
+	url = https://github.com/Aditya1404Sal/unkernel.git
+	branch = wasmdroid/v3
