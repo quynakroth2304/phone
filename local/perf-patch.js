@@ -7,6 +7,10 @@
 	const enabled = params.get("perf") === "1";
 	const touchStyles = params.get("perfTouch") !== "0";
 	const desynchronized = params.get("perfDesync") !== "0";
+	const opaqueCanvas = params.get("perfOpaque") !== "0";
+	const autostart = params.get("autostart") !== "0";
+	const keepAlive = params.get("perfKeepAlive") !== "0";
+	const governor = params.get("perfGovernor") !== "0";
 	const limit = 200000;
 	const frameWindow = 300;
 	const data = {
@@ -25,6 +29,10 @@
 		workersCreated: 0,
 		contexts: [],
 		memory: { samples: 0, minUsedJSHeapSize: null, maxUsedJSHeapSize: null, latest: null },
+		autostart: { clicks: 0, last: null },
+		wakeLock: { supported: typeof navigator !== "undefined" && typeof navigator.wakeLock?.request === "function", requests: 0, held: false },
+		keepAlive: { on: false, workers: 0, lockHeld: false },
+		thermal: { suspected: false, since: null, notes: [] },
 	};
 	let frameWrite = 0;
 	let frameCount = 0;
@@ -87,12 +95,20 @@
 		}
 	}
 
+	// The page's screen canvas (#fb) takes the guest's pictures on a 2D context: with
+	// desynchronized the compositor presents it without syncing to the page's paint,
+	// and with alpha false the canvas is opaque (no blending with what is behind it).
 	const canvasProto = globalThis.HTMLCanvasElement?.prototype;
 	const getContext = canvasProto?.getContext;
-	if (typeof getContext === "function" && (desynchronized || enabled)) {
+	if (typeof getContext === "function") {
 		canvasProto.getContext = function (kind, attributes) {
 			const screen2d = this.id === "fb" && String(kind).toLowerCase() === "2d";
-			const options = screen2d && desynchronized ? { ...(attributes ?? {}), desynchronized: true } : attributes;
+			let options = attributes;
+			if (screen2d) {
+				options = { ...(attributes ?? {}) };
+				if (desynchronized) options.desynchronized = true;
+				if (opaqueCanvas) options.alpha = false;
+			}
 			const context = Reflect.apply(getContext, this, options === undefined ? [kind] : [kind, options]);
 			if (screen2d && context && enabled) {
 				const actual = context.getContextAttributes?.();
@@ -105,6 +121,107 @@
 			return context;
 		};
 	}
+
+	// The phone starts by itself: when a Start / Continue button appears enabled, press it
+	// (?autostart=0 keeps the old behavior). Turnstile's widget still has its own say; this
+	// presses nothing a human check is gating.
+	const pressed = new WeakSet();
+	const pressWhenReady = (button) => {
+		if (!autostart || !button || pressed.has(button) || button.disabled) return;
+		pressed.add(button);
+		setTimeout(() => {
+			if (!button.isConnected || button.disabled) return;
+			button.click();
+			data.autostart.clicks++;
+			data.autostart.last = button.id || "?";
+		}, 250);
+	};
+	const watchAutostart = () => {
+		if (!autostart) return;
+		const ids = ["start", "continue-saved", "start-new"];
+		const scan = () => { for (const id of ids) pressWhenReady(document.getElementById(id)); };
+		scan();
+		const mo = new MutationObserver(scan);
+		mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled"] });
+	};
+	if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchAutostart, { once: true });
+	else watchAutostart();
+
+	// The screen stays on while the page shows it (Wake Lock), asked again when the tab
+	// comes back; a worker's timer and a held Web Lock keep a hidden tab's clocks less
+	// throttled (the browser still decides: this asks, it does not force).
+	const wake = { sentinel: null };
+	const takeWakeLock = async () => {
+		if (!keepAlive || !data.wakeLock.supported) return;
+		try {
+			data.wakeLock.requests++;
+			wake.sentinel = await navigator.wakeLock.request("screen");
+			data.wakeLock.held = true;
+			wake.sentinel.addEventListener("release", () => { data.wakeLock.held = false; });
+		} catch (error) {
+			console.warn("wasmdroid perf: wake lock refused", error);
+		}
+	};
+	if (keepAlive) {
+		document.addEventListener("visibilitychange", () => {
+			if (!document.hidden && wake.sentinel?.released !== false) takeWakeLock();
+		});
+		// A wake lock needs a user gesture on most browsers: take it at the first one.
+		for (const ev of ["pointerdown", "keydown"]) document.addEventListener(ev, () => { if (!wake.sentinel || wake.sentinel.released) takeWakeLock(); }, { once: false, capture: true, passive: true });
+		takeWakeLock();
+		try {
+			// A worker's setInterval is not throttled like the page's while the tab is hidden:
+			// its pings keep this page's timers warmer (they do not stop the browser saving power).
+			const src = "let n=0;setInterval(()=>{postMessage(++n)},1000);";
+			const worker = new Worker(URL.createObjectURL(new Blob([src], { type: "text/javascript" })));
+			worker.addEventListener("message", () => {});
+			data.keepAlive.workers++;
+			data.keepAlive.on = true;
+		} catch (error) {
+			console.warn("wasmdroid perf: keep-alive worker unavailable", error);
+		}
+		// A held lock marks the page busy: the browser's tab-discarding heuristics hold off.
+		if (navigator.locks?.request) {
+			navigator.locks.request("wasmdroid-keepalive", () => new Promise(() => {})).catch(() => {});
+			data.keepAlive.lockHeld = true;
+		}
+	}
+
+	// Heat shows up as frame times that stay long: watch a rolling window and say when it
+	// looks like throttling (the browser gives no thermal sensor). It reports only: the page
+	// never lowers the guest's resolution or its rate by itself.
+	const thermal = { window: [], goodAt: 0 };
+	const watchThermal = () => {
+		if (!governor) return;
+		let last = 0;
+		const step = (now) => {
+			if (last) {
+				thermal.window.push(now - last);
+				if (thermal.window.length > 600) thermal.window.shift();
+			}
+			last = now;
+			if (!document.hidden && thermal.window.length >= 300 && now - (thermal.goodAt || 0) > 5000) {
+				const sorted = [...thermal.window].sort((a, b) => a - b);
+				const p95 = sorted[Math.floor(sorted.length * 0.95)];
+				const p50 = sorted[Math.floor(sorted.length * 0.5)];
+				if (p50 < 20 && p95 > 50) {
+					if (!data.thermal.suspected) {
+						data.thermal.suspected = true;
+						data.thermal.since = new Date().toISOString();
+						data.thermal.notes.push(`p50 ${p50.toFixed(1)} ms, p95 ${p95.toFixed(1)} ms: possible thermal throttling`);
+						if (data.thermal.notes.length > 20) data.thermal.notes.shift();
+					}
+				} else if (p95 < 25) {
+					data.thermal.suspected = false;
+					thermal.goodAt = now;
+				}
+			}
+			requestAnimationFrame(step);
+		};
+		requestAnimationFrame(step);
+	};
+	if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", watchThermal, { once: true });
+	else watchThermal();
 
 	if (!enabled) return;
 
@@ -184,7 +301,7 @@
 		const screen = document.getElementById("fb");
 		const duration = firstFrameAt === null || lastFrameAt === null ? 0 : lastFrameAt - firstFrameAt;
 		return {
-			schema: "wasmdroid-perf-v1",
+			schema: "wasmdroid-perf-v2",
 			startedAt: data.startedAt,
 			exportedAt: new Date().toISOString(),
 			browser: navigator.userAgent,
@@ -208,6 +325,10 @@
 			memory: data.memory.samples ? data.memory : null,
 			workersCreated: data.workersCreated,
 			canvasContexts: data.contexts,
+			autostart: data.autostart,
+			wakeLock: data.wakeLock,
+			keepAlive: data.keepAlive,
+			thermal: data.thermal,
 			notes: {
 				inputToCanvasSubmitMs: "Approximation: pointerdown to the next drawImage/putImageData/fillRect/clearRect call on #fb; not photon time.",
 				inputToPixelChangeMs: "Read from the page's built-in sampled-pixel probe when available; the probe itself performs full-canvas getImageData reads.",
@@ -215,6 +336,7 @@
 				workersCreated: "Worker constructors observed by this window since page load; not the active worker count.",
 				memory: "performance.memory JS heap only; not Wasm, SharedArrayBuffer, GPU memory, or Node RSS.",
 				gc: "The browser does not expose a reliable per-page GC event/timing API; long tasks are not GC-specific.",
+				thermal: "Inferred from sustained frame times only; no thermal sensor is read. It reports, it does not throttle.",
 			},
 		};
 	};
@@ -318,11 +440,11 @@
 				lastMemorySample = now;
 			}
 			summaryText.textContent = [
-				`rAF FPS ${fps.toFixed(1)} | frames ${frameCount}`,
+				`rAF FPS ${fps.toFixed(1)} | frames ${frameCount}${data.thermal.suspected ? " | HEAT?" : ""}`,
 				`recent frame ms p50/p95/p99 ${percentile(recent, 0.5) ?? "-"} / ${percentile(recent, 0.95) ?? "-"} / ${percentile(recent, 0.99) ?? "-"}`,
 				`>16.7ms ${data.framesOver16_7ms} | >11.1ms ${data.framesOver11_1ms}`,
 				`input→draw ${percentile(data.inputToCanvasSubmitMs, 0.5) ?? "-"} / ${percentile(data.inputToCanvasSubmitMs, 0.95) ?? "-"} / ${percentile(data.inputToCanvasSubmitMs, 0.99) ?? "-"} ms`,
-				`long tasks ${data.longTasks.count} | workers created ${data.workersCreated}`,
+				`long tasks ${data.longTasks.count} | autostart presses ${data.autostart.clicks} | wake lock ${data.wakeLock.held ? "on" : "off"}`,
 			].join("\n");
 			lastHud = now;
 		};

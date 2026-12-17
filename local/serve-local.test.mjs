@@ -71,7 +71,7 @@ test("the served page injects the same-origin perf patch without weakening isola
 	assert.equal(patch.headers["cross-origin-embedder-policy"], "require-corp");
 	const compressedPatch = await rawGet("/perf-patch.js", { "accept-encoding": "gzip" });
 	assert.equal(compressedPatch.headers["content-encoding"], "gzip");
-	assert.match(gunzipSync(compressedPatch.body).toString(), /wasmdroid-perf-v1/);
+	assert.match(gunzipSync(compressedPatch.body).toString(), /wasmdroid-perf-v2/);
 	const unchanged = await rawGet("/", { "if-none-match": page.headers.etag });
 	assert.equal(unchanged.status, 304);
 });
