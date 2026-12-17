@@ -13,6 +13,13 @@ The local server listens on `127.0.0.1:8497`; this is a loopback-only server, no
    - Repeat that sequence until five minutes have elapsed. Avoid typing or network-heavy downloads.
 6. Press **Copy JSON** in the performance HUD to stop that run and export it. If clipboard access is denied, the JSON appears in the text box for manual copying.
 7. Repeat with `?perf=1&perfDesync=0` to compare the 2D canvas `desynchronized` hint against the default. Change only that query flag; reload and repeat the same workload. To disable the added touch CSS for an additional A/B run, append `&perfTouch=0`. The Android canvas already has `touch-action:none` in its stylesheet. For a server-response A/B, add `?perfCompress=0&perfCache=0` to one static asset URL to compare it without compression and immutable caching; these are per-request controls. The patch script itself accepts `?perfCompress=0`.
+
+   Page-only A/B flags added in the perf patch v2 (each keeps the 1080p resolution; change one flag per run):
+   - `&perfOpaque=0` — the `#fb` canvas stays alpha-blended instead of opaque (`alpha:false`). Compare frame time p50/p95.
+   - `&autostart=0` — the page waits for a manual Start/Continue press (the escape hatch; also the source-side `?autostart=0`).
+   - `&perfKeepAlive=0` — no screen Wake Lock, no keep-alive worker, no held Web Lock. Compare the 30-minute run: without it a hidden or dimmed tab throttles harder.
+   - `&perfGovernor=0` — no rolling-window thermal suspicion marker (the HUD's `HEAT?` flag and the JSON's `thermal` block).
+   - `?refresh=90` / `?refresh=120` (source build) — the guest's EDID advertises that rate; meaningful only on a viewer display that physically supports it. The G8X panel is 60 Hz: there, keep the default (no flag = 60 Hz).
 8. For a separate, uninstrumented Chrome DevTools trace, connect Android Chrome to desktop Chrome's `chrome://inspect/#devices`, open the page, and record the same workload in **Performance**. Tracing adds overhead, so do not mix its run with the HUD result.
 9. Run a separate 30-minute continuous workload using the same fixed app and scrolling actions. Record battery temperature at the start and end (Android Settings or `adb shell dumpsys battery`; Android reports tenths of a degree C), battery level, and any visible throttling/frame degradation. Browser JavaScript cannot reliably read thermal throttling sensors.
 10. Record total memory while the guest is running. With USB debugging, `adb shell dumpsys meminfo com.android.chrome` and the Termux process can help; Android's system memory view is useful for overall pressure. `performance.memory` in the JSON is only the JS heap, **not** Wasm linear memory, `SharedArrayBuffer`, GPU memory, or Node RSS.

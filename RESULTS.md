@@ -35,5 +35,6 @@ Only test these counts in separate fresh sessions; never overwrite or restore ac
 
 - No measurement here demonstrates p95 input-to-photon below 50 ms, stable 60 FPS, p99 below 20 ms, or thermal stability over 30 minutes.
 - The HUD's pointer-to-canvas-call interval is not input-to-photon. The built-in sampled-pixel probe is approximate and performs full-canvas reads.
-- The LG G8X display is 60Hz. No 90Hz result is claimed.
-- vCPU/JIT tick and hit-rate counters, Wasm/GPU memory, and thermal sensors are not exposed by the added browser HUD.
+- The LG G8X display is 60Hz. No 90Hz or 120Hz result is claimed; `?refresh=` changes only the guest's EDID timing, and a rate above the panel's is bounded by the panel.
+- vCPU/JIT tick and hit-rate counters, Wasm/GPU memory, and thermal sensors are not exposed by the added browser HUD; the `HEAT?` marker is frame-time inference only.
+- The JSON now reports `autostart`, `wakeLock`, `keepAlive` and `thermal` blocks (schema `wasmdroid-perf-v2`); a Before run made with v1 lacks them, so compare only the shared fields.

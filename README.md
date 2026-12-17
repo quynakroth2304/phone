@@ -249,6 +249,36 @@ computer's connection (TCP and UDP, no per-visitor limit). `curl -fsSL https://w
 runs it on 127.0.0.1; it takes wasmdroid's page only and refuses that computer and its local network. Nothing to
 install first: no Python.
 
+## Running and measuring on an LG G8X (Snapdragon 855)
+
+The local run works on the phone itself, through Termux:
+
+1. Install Termux (the F-Droid build), then `pkg install nodejs-lts git`. Clone with
+   `git clone --recurse-submodules` (the `unkernel` submodule is needed to build the page; `run.mjs` itself
+   serves a release's prebuilt page).
+2. Keep the phone awake and the apps unthrottled: `termux-wake-lock`, and Settings → Battery → unrestricted
+   for both Termux and Chrome. Do not run the sustained test while charging: heat throttles the Snapdragon
+   855 and skews every number.
+3. `node local/run.mjs` (the first run downloads the release's files, about 1.3 GB, into `local-data/`), then
+   open `http://127.0.0.1:8497/` in Chrome. The phone boots by itself once the files are ready
+   (`?autostart=0` restores the old wait-at-Start behavior); sound starts at the first touch, as a browser
+   needs a user gesture for audio.
+4. Measure with `?perf=1` (the HUD in the page's corner): warm the guest for 60 s, press **Reset & start**,
+   run the fixed five-minute workload of [MEASURE.md](./MEASURE.md), then **Copy JSON** and fill
+   [RESULTS.md](./RESULTS.md). The G8X panel is 60 Hz, so `observedFps` there is bounded by 60; `?refresh=90`
+   or `?refresh=120` is meaningful only on a viewer display that physically supports that rate.
+
+The page-only knobs the local server injects (`local/perf-patch.js`, schema `wasmdroid-perf-v2`):
+`perfDesync=0` (the `#fb` canvas's `desynchronized` hint), `perfOpaque=0` (`alpha:false`), `perfTouch=0`
+(the touch CSS), `perfKeepAlive=0` (the screen Wake Lock, the hidden-tab keep-alive worker and the held Web
+Lock), `perfGovernor=0` (the frame-time thermal suspicion marker), `autostart=0`. Each keeps the 1080p
+resolution; change one per A/B run. Source-side knobs (`unkernel/web`): `?refresh=60..240` (the guest's EDID
+rate), `?autostart=0`, plus the existing `?cpus=4|8`, `?sound=0`, `?snapshots=0`.
+
+The snapshot sets are made with test tools that are not in this repo yet, so a change of CPUs, memory or the
+guest's init needs a fresh set: without a matching one the page cold-boots (about a minute), and Save my phone
+stores the result in the browser as the next start's phone.
+
 ## License
 
 MIT for this repo (see `LICENSE`). The relay's programs also carry Go's standard library (BSD-3-Clause) and
