@@ -19,8 +19,8 @@
 // it is loaded at the first /share/ upgrade, so local/run.mjs (no Share) needs no submodule.
 // Run alone (local.sh) it takes its settings from the environment; local/run.mjs imports serveLocal().
 import http from "node:http";
-import { createHmac, randomBytes } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createHmac, pbkdf2Sync, randomBytes, timingSafeEqual } from "node:crypto";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Readable, pipeline } from "node:stream";
@@ -188,6 +188,210 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 	let own = [];
 	const rooms = new Map(); // room id -> { room, tamper, helloDone, conns: Set<{ side, raw }> }
 	let nextRoom = {}; // /__share's join and tamper, for the next room a send opens
+
+	const ACCOUNT_DIR = path.join(R, "local-data");
+	const ACCOUNT_FILE = path.join(ACCOUNT_DIR, "accounts.json");
+	mkdirSync(ACCOUNT_DIR, { recursive: true });
+
+	function readAccounts() {
+		try {
+			const data = JSON.parse(readFileSync(ACCOUNT_FILE, "utf8"));
+			return data && typeof data === "object" && data.users ? data : { users: {} };
+		} catch {
+			return { users: {} };
+		}
+	}
+
+	function writeAccounts(data) {
+		const tmp = `${ACCOUNT_FILE}.tmp-${process.pid}-${Date.now()}`;
+		writeFileSync(tmp, JSON.stringify(data, null, 2));
+		renameSync(tmp, ACCOUNT_FILE);
+	}
+
+	function passwordHash(password, salt = randomBytes(16).toString("hex")) {
+		return `${salt}:${pbkdf2Sync(password, salt, 120000, 32, "sha256").toString("hex")}`;
+	}
+
+	function passwordMatches(password, stored) {
+		const [salt, hash] = (stored || "").split(":");
+		if (!salt || !hash) return false;
+		const actual = pbkdf2Sync(password, salt, 120000, 32, "sha256");
+		const expected = Buffer.from(hash, "hex");
+		return actual.length === expected.length && timingSafeEqual(actual, expected);
+	}
+
+	function accountId(req) {
+		const part = (req.headers.cookie ?? "").split(";").map((c) => c.trim()).find((c) => c.startsWith("wm_account="));
+		if (!part) return null;
+		const [payload, sig, ...extra] = part.slice("wm_account=".length).split(".");
+		if (!payload || !sig || extra.length) return null;
+		try {
+			const given = Buffer.from(sig, "base64url");
+			const expected = sign(payload);
+			if (given.length !== expected.length || !timingSafeEqual(given, expected)) return null;
+			const session = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+			return session?.uid && session.exp > Date.now() / 1000 ? session.uid : null;
+		} catch {
+			return null;
+		}
+	}
+
+	function accountCookie(uid) {
+		const payload = b64u(JSON.stringify({ uid, exp: Math.floor(Date.now() / 1000) + COOKIE_TTL }));
+		return `wm_account=${payload}.${b64u(sign(payload))}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${COOKIE_TTL}`;
+	}
+
+	const VM_API_URL = (process.env.VM_API_URL || "").replace(/\/+$/, "");
+	const VM_API_TOKEN = process.env.VM_API_TOKEN || "";
+
+	async function remoteVm(uid, action = "status") {
+		if (!VM_API_URL) return { status: "not-configured", uptimeSupported: true };
+		const suffix = action === "status" ? "" : `/${action}`;
+		const method = action === "status" ? "GET" : "POST";
+		try {
+			const response = await fetch(`${VM_API_URL}/v1/vms/${encodeURIComponent(uid)}${suffix}`, {
+				method,
+				headers: {
+					accept: "application/json",
+					...(VM_API_TOKEN ? { authorization: `Bearer ${VM_API_TOKEN}` } : {}),
+					...(method === "POST" ? { "content-type": "application/json" } : {}),
+				},
+				...(method === "POST" ? { body: JSON.stringify({ accountId: uid }) } : {}),
+			});
+			const body = await response.json().catch(() => ({}));
+			if (!response.ok) return { status: "error", error: body.error || `VM API returned ${response.status}`, uptimeSupported: true };
+			return {
+				status: body.status || "running",
+				instanceId: body.instanceId || uid,
+				startedAt: body.startedAt,
+				uptimeSupported: true,
+			};
+		} catch (error) {
+			return { status: "offline", error: error?.message || "VM API unreachable", uptimeSupported: true };
+		}
+	}
+
+	async function reconcileVm(uid) {
+		const data = readAccounts();
+		const user = Object.values(data.users).find((candidate) => candidate.id === uid);
+		if (!user) return null;
+		const vm = await remoteVm(uid, "status");
+		user.vm = { ...vm, startedAt: vm.startedAt || user.vm?.startedAt };
+		writeAccounts(data);
+		return user.vm;
+	}
+
+	async function startVm(uid) {
+		const data = readAccounts();
+		const user = Object.values(data.users).find((candidate) => candidate.id === uid);
+		if (!user) return null;
+		const vm = await remoteVm(uid, "start");
+		user.vm = { ...vm, startedAt: vm.startedAt || user.vm?.startedAt || new Date().toISOString() };
+		writeAccounts(data);
+		return user.vm;
+	}
+
+	async function readJson(req) {
+		let raw = "";
+		for await (const chunk of req) raw += chunk;
+		try {
+			return JSON.parse(raw);
+		} catch {
+			return null;
+		}
+	}
+
+	function accountHtml() {
+		return `<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Đăng nhập - WasmDroid</title>
+<style>body{font-family:system-ui;margin:0;background:#07111f;color:#eef6ff;display:grid;place-items:center;min-height:100vh}main{width:min(390px,calc(100% - 32px));border:1px solid #26384d;border-radius:16px;padding:24px;background:#0d1a2a}h1{margin-top:0}.tabs{display:flex;gap:8px;margin-bottom:16px}button,input{font:inherit}.tabs button{flex:1;border:0;border-radius:8px;padding:10px;color:#aab8c8;background:#15263a}form{display:grid;gap:10px}input{box-sizing:border-box;width:100%;border:1px solid #31465f;border-radius:8px;padding:11px;background:#091521;color:white}form button{border:0;border-radius:8px;padding:11px;background:#34d399;color:#052016;font-weight:700}.error{min-height:20px;color:#ffb4b4}#register{display:none}</style></head>
+<body><main><h1>Tài khoản WasmDroid</h1><div class="tabs"><button id="loginTab" type="button">Đăng nhập</button><button id="registerTab" type="button">Tạo tài khoản</button></div>
+<form id="login"><input name="email" type="email" required placeholder="Email"><input name="password" type="password" minlength="8" required placeholder="Mật khẩu"><button>Đăng nhập</button></form>
+<form id="register"><input name="email" type="email" required placeholder="Email"><input name="password" type="password" minlength="8" required placeholder="Mật khẩu (tối thiểu 8 ký tự)"><button>Tạo tài khoản</button></form><div id="error" class="error"></div></main>
+<script>const $=s=>document.querySelector(s),show=id=>{$('#login').style.display=id==='login'?'grid':'none';$('#register').style.display=id==='register'?'grid':'none';$('#error').textContent=''};$('#loginTab').onclick=()=>show('login');$('#registerTab').onclick=()=>show('register');for(const id of ['login','register'])$('#'+id).addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.currentTarget),body={email:String(f.get('email')).trim().toLowerCase(),password:String(f.get('password'))};const r=await fetch('/api/account/'+id,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));if(!r.ok)$('#error').textContent=j.error||'Không thể hoàn tất';else location.replace(new URLSearchParams(location.search).get('next')||'/android.html')});</script></body></html>`;
+	}
+
+	async function accountApi(req, res, pathname) {
+		if (pathname === "/api/account/register") {
+			if (req.method !== "POST") return reply(res, 405, '{"error":"POST only"}', "application/json");
+			const body = await readJson(req);
+			const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+			const password = typeof body?.password === "string" ? body.password : "";
+			if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return reply(res, 400, '{"error":"Email không hợp lệ"}', "application/json");
+			if (password.length < 8) return reply(res, 400, '{"error":"Mật khẩu phải có ít nhất 8 ký tự"}', "application/json");
+			const data = readAccounts();
+			if (data.users[email]) return reply(res, 409, '{"error":"Email đã được sử dụng"}', "application/json");
+			const now = new Date().toISOString();
+			const user = {
+				id: randomBytes(16).toString("hex"),
+				email,
+				passwordHash: passwordHash(password),
+				createdAt: now,
+				vm: { status: "running", startedAt: now, uptimeSupported: true },
+			};
+			data.users[email] = user;
+			writeAccounts(data);
+			user.vm = await startVm(user.id) || user.vm;
+			reply(res, 200, JSON.stringify({ ok: true, user: { id: user.id, email: user.email, vm: user.vm } }), "application/json", {
+				"set-cookie": accountCookie(user.id),
+			});
+			return;
+		}
+		if (pathname === "/api/account/login") {
+			if (req.method !== "POST") return reply(res, 405, '{"error":"POST only"}', "application/json");
+			const body = await readJson(req);
+			const email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+			const password = typeof body?.password === "string" ? body.password : "";
+			const data = readAccounts();
+			const user = data.users[email];
+			if (!user || !passwordMatches(password, user.passwordHash)) return reply(res, 401, '{"error":"Email hoặc mật khẩu không đúng"}', "application/json");
+			user.vm = await startVm(user.id) || user.vm;
+			writeAccounts(data);
+			reply(res, 200, JSON.stringify({ ok: true, user: { id: user.id, email: user.email, vm: user.vm } }), "application/json", {
+				"set-cookie": accountCookie(user.id),
+			});
+			return;
+		}
+		if (pathname === "/api/account/logout") {
+			if (req.method !== "POST") return reply(res, 405, '{"error":"POST only"}', "application/json");
+			reply(res, 200, '{"ok":true}', "application/json", {
+				"set-cookie": "wm_account=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0",
+			});
+			return;
+		}
+		if (pathname === "/api/account/me" || pathname === "/api/vm/status") {
+			if (req.method !== "GET") return reply(res, 405, '{"error":"GET only"}', "application/json");
+			const uid = accountId(req);
+			const data = readAccounts();
+			const user = uid ? Object.values(data.users).find((candidate) => candidate.id === uid) : null;
+			if (!user) return reply(res, 401, '{"error":"Chưa đăng nhập"}', "application/json");
+			user.vm = await reconcileVm(user.id) || user.vm;
+			reply(res, 200, JSON.stringify(pathname.endsWith("/me")
+				? { ok: true, user: { id: user.id, email: user.email, createdAt: user.createdAt, vm: user.vm } }
+				: { ok: true, vm: user.vm }), "application/json");
+			return;
+		}
+		if (pathname === "/api/vm/start" || pathname === "/api/vm/stop" || pathname === "/api/vm/restart") {
+			if (req.method !== "POST") return reply(res, 405, '{"error":"POST only"}', "application/json");
+			const uid = accountId(req);
+			if (!uid) return reply(res, 401, '{"error":"Chưa đăng nhập"}', "application/json");
+			const action = pathname.slice(pathname.lastIndexOf("/") + 1);
+			let vm = action === "start" ? await startVm(uid) : await remoteVm(uid, action);
+			if (!vm) return reply(res, 404, '{"error":"Không tìm thấy tài khoản"}', "application/json");
+			if (action !== "start") {
+				const data = readAccounts();
+				const user = Object.values(data.users).find((candidate) => candidate.id === uid);
+				if (user) {
+					user.vm = vm;
+					writeAccounts(data);
+				}
+			}
+			reply(res, vm.status === "error" || vm.status === "offline" ? 502 : 200, JSON.stringify({ ok: vm.status !== "error" && vm.status !== "offline", vm }), "application/json");
+			return;
+		}
+		reply(res, 404, '{"error":"Không tìm thấy"}', "application/json");
+	}
 
 	async function openSession(req, res) {
 		if (req.method !== "POST") return reply(res, 405, "POST only\n", "text/plain; charset=utf-8", { allow: "POST" });
@@ -558,6 +762,17 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 			}
 			if (url.pathname.startsWith("/share/")) return await sharePlain(req, res, port);
 			if (url.pathname === "/perf-patch.js") return sendPerfPatch(req, res);
+			if (url.pathname === "/account") {
+				res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+				return res.end(accountHtml());
+			}
+			if (url.pathname.startsWith("/api/account/") || url.pathname.startsWith("/api/vm/")) {
+				return await accountApi(req, res, url.pathname);
+			}
+			if (url.pathname === "/android.html" && !accountId(req)) {
+				res.writeHead(302, { location: `/account?next=/android.html`, "cache-control": "no-store" });
+				return res.end();
+			}
 			if (url.pathname === "/session" || url.pathname.startsWith("/lineage/") || url.pathname.startsWith("/files/")) return await sendWorker(req, res, url);
 			sendStatic(req, res, url.pathname, url.searchParams);
 		} catch (e) {
@@ -594,6 +809,14 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 			port = server.address().port;
 			own = [host, `${host}:${port}`, "localhost", `localhost:${port}`, "127.0.0.1", `127.0.0.1:${port}`];
 			if (publicHost) own.push(publicHost);
+			if (VM_API_URL) {
+				const reconcile = setInterval(() => {
+					for (const user of Object.values(readAccounts().users)) {
+						reconcileVm(user.id).catch(() => {});
+					}
+				}, 30000);
+				reconcile.unref();
+			}
 			resolve(server);
 		});
 	});

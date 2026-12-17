@@ -12,7 +12,11 @@ services:
         value: 0.0.0.0
       - key: PORT
         value: 10000
+      - key: VM_API_URL
+        sync: false
+      - key: VM_API_TOKEN
+        sync: false
     disk:
       name: wasmdroid-data
       mountPath: /app/local-data
-      sizeGB: 2
+      sizeGB: 10

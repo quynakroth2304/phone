@@ -38,6 +38,15 @@ after(async () => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
+test("account page is public and Android requires an account session", async () => {
+	const account = await rawGet("/account");
+	assert.equal(account.status, 200);
+	assert.match(account.body.toString(), /Tài khoản WasmDroid/);
+	const android = await rawGet("/android.html");
+	assert.equal(android.status, 302);
+	assert.equal(android.headers.location, "/account?next=/android.html");
+});
+
 function rawGet(pathname, headers = {}) {
 	return new Promise((resolve, reject) => {
 		http.get(`${ORIGIN}${pathname}`, { headers }, (res) => {
