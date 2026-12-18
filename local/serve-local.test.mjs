@@ -99,6 +99,22 @@ test("Brotli is negotiated when preferred and hashed directories cache immutably
 	assert.equal(brotliDecompressSync(response.body).toString(), "export const x=1;\n".repeat(512));
 });
 
+test("a fresh boot in the served page keeps the phone's data disk", async () => {
+	// The release page's minified boot(): a reset call, then the fresh-disk status line.
+	const asset = path.join(site, "assets", "android-keepdisk1.js");
+	writeFileSync(asset, `var x=1;//return await p(L),Q(\`stage\`,\`booting: \${sx.cpus} CPUs, \${ix} MiB, a fresh data disk (kwdisk:\${L.name}-\${L.version})\`),FS(e)\n`);
+	const response = await rawGet("/assets/android-keepdisk1.js");
+	const text = response.body.toString();
+	assert.equal(response.status, 200);
+	assert.match(text, /await Promise\.resolve\(\),Q\(`stage`,`booting: \$\{sx\.cpus\} CPUs, \$\{ix\} MiB, persistent data disk \(kwdisk:\$\{L\.name\}-\$\{L\.version\}\)`\),FS\(e\)/);
+	assert.doesNotMatch(text, /await p\(L\),Q\(`stage`/);
+	// The rewrite gets its own etag and no immutable cache, so no stale copy outlives it.
+	assert.match(response.headers.etag, /-rw1/);
+	assert.doesNotMatch(response.headers["cache-control"], /immutable/);
+	const unchanged = await rawGet("/assets/android-keepdisk1.js", { "if-none-match": response.headers.etag });
+	assert.equal(unchanged.status, 304);
+});
+
 test("static byte ranges stream the requested slice and reject unsatisfiable ranges", async () => {
 	const partial = await rawGet("/assets/bytes.bin", { range: "bytes=2-5", "accept-encoding": "gzip" });
 	assert.equal(partial.status, 206);

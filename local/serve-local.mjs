@@ -553,6 +553,21 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 		return typeof value === "string" && value.split(",").some((tag) => tag.trim() === "*" || tag.trim() === etag);
 	}
 
+	/**
+	 * The release page's fresh boot wipes the phone's data disk (resetDataDisk,
+	 * minified): keep the disk instead, so apps, files and settings survive a page
+	 * restart. A page-only fix (type a): the unkernel source (web/src/android.ts
+	 * boot()) already keeps the disk; this serves the same behavior on the
+	 * prebuilt page. Returns `text` unchanged when the pattern is absent.
+	 */
+	function keepDataDisk(text) {
+		const freshBoot = /await \w+\(\w+\),(\w+)\(`stage`,`booting: (\$\{\w+\.cpus\} CPUs, \$\{\w+\} MiB), a fresh data disk \(kwdisk:\$\{(\w+)\.name\}-\$\{\3\.version\}\)`\)/;
+		const patched = text.replace(freshBoot, (m, statusFn, dims, disk) =>
+			"await Promise.resolve()," + statusFn + "(`stage`,`booting: " + dims + ", persistent data disk (kwdisk:${" + disk + ".name}-${" + disk + ".version})`)");
+		// The boot's welcome text agrees with it.
+		return patched.replaceAll("booting on a fresh data disk", "booting with persistent data disk");
+	}
+
 	function sendPerfPatch(req, res) {
 		if (req.method !== "GET" && req.method !== "HEAD") {
 			res.writeHead(405, { ...siteHeaders("/perf-patch.js"), allow: "GET, HEAD", "cache-control": "no-store" });
@@ -617,19 +632,28 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 				size = body.length;
 			}
 		} else if (/\.(?:js|mjs)$/i.test(file)) {
-			const source = readFileSync(file);
-			const text = source.toString("utf8");
+			const text0 = readFileSync(file, "utf8");
+			let text = text0;
 			if (text.includes("ws://127.0.0.1:8497/wisp/")) {
 				const reqHost = (req.headers.host ?? publicHost ?? "").split(",")[0].trim();
 				const protocol = (req.headers["x-forwarded-proto"] ?? "http").toString().split(",")[0].trim();
 				const relayProtocol = protocol === "https" ? "wss" : "ws";
 				const relayHost = publicHost ?? reqHost;
 				const relay = relayHost ? `${relayProtocol}://${relayHost}/wisp/` : "ws://127.0.0.1:8497/wisp/";
-				body = Buffer.from(text.replaceAll("ws://127.0.0.1:8497/wisp/", relay));
+				text = text.replaceAll("ws://127.0.0.1:8497/wisp/", relay);
+			}
+			// The prebuilt page's fresh boot wipes the phone's data disk; serve it keeping the disk instead.
+			text = keepDataDisk(text);
+			if (text !== text0) {
+				body = Buffer.from(text);
 				size = body.length;
 			}
 		}
-		const rawEtag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${injectPatch ? "-perf1" : ""}"`;
+		// A rewritten body (the wisp URL or the data-disk patch) gets its own etag, and no
+		// immutable caching: the browser must revalidate, so an older cached copy of the
+		// same asset name does not outlive the patch.
+		const rewritten = !!body && !injectPatch;
+		const rawEtag = `"${st.size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}${injectPatch ? "-perf1" : ""}${rewritten ? "-rw1" : ""}"`;
 		let range = parseByteRange(req.headers.range, size);
 		const ifRange = req.headers["if-range"];
 		if (range && ifRange) {
@@ -645,7 +669,7 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 		const encoding = !range && compressible && !disableCompression ? preferredEncoding(req.headers["accept-encoding"]) : undefined;
 		const responseEtag = `${rawEtag}${encoding ? `-${encoding}` : ""}`;
 		if (notModified(req, responseEtag)) {
-			res.writeHead(304, staticReplyHeaders(pathname, file, st, base, { size, etag: responseEtag, encoding, disableImmutable }));
+			res.writeHead(304, staticReplyHeaders(pathname, file, st, base, { size, etag: responseEtag, encoding, disableImmutable: disableImmutable || rewritten }));
 			return res.end();
 		}
 		res.writeHead(range ? 206 : 200, staticReplyHeaders(pathname, file, st, base, {
@@ -654,7 +678,7 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 			etag: responseEtag,
 			encoding,
 			range,
-			disableImmutable,
+			disableImmutable: disableImmutable || rewritten,
 		}));
 		if (req.method === "HEAD") return res.end();
 		let source = body ? Readable.from([range ? body.subarray(range.start, range.end + 1) : body]) : createReadStream(file, range ? { start: range.start, end: range.end } : {});
