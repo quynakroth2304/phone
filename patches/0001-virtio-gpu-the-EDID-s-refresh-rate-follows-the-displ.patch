@@ -1,0 +1,179 @@
+From 090cb557081a143f4806257f3058dda70b434dd0 Mon Sep 17 00:00:00 2001
+From: quynakroth2304 <125133573+quynakroth2304@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:05 +0700
+Subject: [PATCH 1/3] virtio-gpu: the EDID's refresh rate follows the display
+ size's hz (default 60)
+
+DisplaySize takes an optional hz; fitGpuSize keeps it while the pixel clock is fitted, and makeEdid computes CVT-RB blanking at that rate. Lets the page offer the guest a 90/120 Hz mode (?refresh=) without changing the 1080p resolution; without hz the block is byte-identical to before.
+---
+ js/core/display.ts    |  2 ++
+ js/core/virtio-gpu.ts | 27 +++++++++-------
+ test/edid.test.ts     | 75 +++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 93 insertions(+), 11 deletions(-)
+ create mode 100644 test/edid.test.ts
+
+diff --git a/js/core/display.ts b/js/core/display.ts
+index a406af9..6f68911 100644
+--- a/js/core/display.ts
++++ b/js/core/display.ts
+@@ -73,6 +73,8 @@ export interface DisplaySize {
+ 	 * when the mode differs from it. Default: unknown.
+ 	 */
+ 	dpi?: number;
++	/** The mode's refresh rate as the guest sees it (the EDID's timing). Default: 60 Hz. */
++	hz?: number;
+ }
+ 
+ /**
+diff --git a/js/core/virtio-gpu.ts b/js/core/virtio-gpu.ts
+index dc1c34d..daaeed9 100644
+--- a/js/core/virtio-gpu.ts
++++ b/js/core/virtio-gpu.ts
+@@ -772,10 +772,12 @@ function resp(type: number, size = HDR): Uint8Array {
+ 	return b;
+ }
+ 
+-/** CVT-RB vertical blanking lines of a mode `h` lines high at 60 Hz (makeEdid()). */
+-const cvtVblank = (h: number) => Math.max(15, Math.ceil((460e-6 * 60 * (h + 3)) / (1 - 460e-6 * 60)));
+-/** makeEdid()'s pixel clock in 10 kHz units: (w + 160) x (h + vblank) at 60 Hz. */
+-const edidClock = (w: number, h: number) => Math.round(((w + 160) * (h + cvtVblank(h)) * 60) / 10000);
++/** A mode's refresh rate as the EDID advertises it (the size's `hz`, clamped; default 60). */
++const edidHz = (s: DisplaySize) => Math.min(240, Math.max(1, Math.round(s.hz || 60)));
++/** CVT-RB vertical blanking lines of a mode `h` lines high at `hz` Hz (makeEdid()). */
++const cvtVblank = (h: number, hz = 60) => Math.max(15, Math.ceil((460e-6 * hz * (h + 3)) / (1 - 460e-6 * hz)));
++/** makeEdid()'s pixel clock in 10 kHz units: (w + 160) x (h + vblank) at `hz` Hz. */
++const edidClock = (w: number, h: number, hz = 60) => Math.round(((w + 160) * (h + cvtVblank(h, hz)) * hz) / 10000);
+ 
+ /**
+  * The size the device offers for a wanted one (GET_DISPLAY_INFO and
+@@ -788,6 +790,7 @@ const edidClock = (w: number, h: number) => Math.round(((w + 160) * (h + cvtVbla
+  */
+ export function fitGpuSize(s: DisplaySize): DisplaySize {
+ 	let w = Math.round(s.width) || 640, h = Math.round(s.height) || 480;
++	const hz = edidHz(s);
+ 	if (w > 4095 || h > 4095) {
+ 		const k = Math.min(4095 / w, 4095 / h);
+ 		w = Math.min(4095, Math.round(w * k));
+@@ -795,19 +798,21 @@ export function fitGpuSize(s: DisplaySize): DisplaySize {
+ 	}
+ 	w = Math.max(64, w);
+ 	h = Math.max(64, h);
+-	while (edidClock(w, h) > 0xffff) {
++	while (edidClock(w, h, hz) > 0xffff) {
+ 		w = Math.max(64, Math.floor(w * 0.99));
+ 		h = Math.max(64, Math.floor(h * 0.99));
+ 	}
+-	return { width: w, height: h, dpi: s.dpi };
++	return { width: w, height: h, dpi: s.dpi, hz };
+ }
+ 
+ /**
+- * An EDID 1.4 base block for one mode at 60 Hz (CVT reduced blanking
+- * timings), with the physical size from `dpi` when known, named
+- * "unkernel". The size must fit (fitGpuSize()).
++ * An EDID 1.4 base block for one mode at the size's refresh rate
++ * (`hz`, default 60; CVT reduced blanking timings), with the physical
++ * size from `dpi` when known, named "unkernel". The size must fit
++ * (fitGpuSize()).
+  */
+ export function makeEdid(s: DisplaySize): Uint8Array {
++	const hz = edidHz(s);
+ 	const e = new Uint8Array(128);
+ 	e.set([0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00]);
+ 	// Manufacturer "UNK" (5 bits per letter), product 1, serial 0, week 1 of 2026.
+@@ -831,8 +836,8 @@ export function makeEdid(s: DisplaySize): Uint8Array {
+ 	for (let i = 38; i < 54; i++) e[i] = 1; // no standard timings
+ 	// Detailed timing: CVT-RB blanking.
+ 	const hb = 160, hfp = 48, hs = 32, vfp = 3, vs = 6;
+-	const vb = cvtVblank(h);
+-	const clock = Math.min(0xffff, edidClock(w, h));
++	const vb = cvtVblank(h, hz);
++	const clock = Math.min(0xffff, edidClock(w, h, hz));
+ 	const d = 54;
+ 	e[d] = clock & 0xff;
+ 	e[d + 1] = clock >> 8;
+diff --git a/test/edid.test.ts b/test/edid.test.ts
+new file mode 100644
+index 0000000..f74fa75
+--- /dev/null
++++ b/test/edid.test.ts
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: MIT
++// The EDID the virtio-gpu device hands the guest (js/core/virtio-gpu.ts):
++// its detailed timing's refresh rate follows the size's `hz` (default 60),
++// the block's checksum stays valid, and fitGpuSize() keeps the rate while
++// it shrinks a size whose pixel clock would overflow the EDID's 16 bits.
++//
++//   node --test test/edid.test.ts
++import assert from "node:assert/strict";
++import { test } from "node:test";
++import { fitGpuSize, makeEdid } from "../js/core/virtio-gpu.ts";
++
++/** The EDID's checksum: all 128 bytes add to 0 mod 256. */
++const checksumOk = (e: Uint8Array) => {
++	let sum = 0;
++	for (let i = 0; i < 128; i++) sum = (sum + e[i]!) & 0xff;
++	return sum === 0;
++};
++
++/** The detailed timing's refresh rate as the EDID's bytes say it (Hz, whole). */
++function edidRefresh(e: Uint8Array): number {
++	const d = 54;
++	const clock = e[d]! | (e[d + 1]! << 8); // 10 kHz units
++	const w = e[d + 2]! | ((e[d + 4]! >> 4) << 8);
++	const hb = e[d + 3]! | ((e[d + 4]! & 0x0f) << 8);
++	const h = e[d + 5]! | ((e[d + 7]! >> 4) << 8);
++	const vb = e[d + 6]! | ((e[d + 7]! & 0x0f) << 8);
++	return Math.round((clock * 10000) / ((w + hb) * (h + vb)));
++}
++
++/** The detailed timing's size, as the block gives it. */
++function edidSize(e: Uint8Array): { width: number; height: number } {
++	const d = 54;
++	return { width: e[d + 2]! | ((e[d + 4]! >> 4) << 8), height: e[d + 5]! | ((e[d + 7]! >> 4) << 8) };
++}
++
++test("the EDID defaults to 60 Hz and stays valid", () => {
++	const e = makeEdid({ width: 1080, height: 1920 });
++	assert.equal(e.length, 128);
++	assert.ok(checksumOk(e));
++	assert.equal(edidRefresh(e), 60);
++	assert.deepEqual(edidSize(e), { width: 1080, height: 1920 });
++});
++
++test("the EDID takes the size's refresh rate", () => {
++	for (const hz of [90, 120, 144]) {
++		const e = makeEdid({ width: 1080, height: 1920, hz });
++		assert.ok(checksumOk(e), `checksum at ${hz} Hz`);
++		assert.equal(edidRefresh(e), hz, `refresh at ${hz} Hz`);
++	}
++});
++
++test("the EDID clamps a rate outside 1..240", () => {
++	const low = makeEdid({ width: 1080, height: 1920, hz: 10 });
++	const high = makeEdid({ width: 1080, height: 1920, hz: 999 });
++	assert.ok(checksumOk(low));
++	assert.ok(checksumOk(high));
++	assert.equal(edidRefresh(low), 10);
++	assert.equal(edidRefresh(high), 240);
++});
++
++test("fitGpuSize keeps the rate and shrinks a size whose clock would overflow", () => {
++	const fit = fitGpuSize({ width: 1080, height: 1920, dpi: 440, hz: 120 });
++	assert.equal(fit.hz, 120);
++	assert.equal(fit.width, 1080);
++	assert.equal(fit.height, 1920);
++	// A size that does not fit at 120 Hz shrinks with its aspect kept; its
++	// EDID still says 120 Hz and its checksum stays valid.
++	const big = { width: 3840, height: 2400, hz: 120 };
++	const fitted = fitGpuSize(big);
++	assert.ok(fitted.width < big.width || fitted.height < big.height);
++	assert.equal(fitted.hz, 120);
++	const e = makeEdid(fitted);
++	assert.ok(checksumOk(e));
++	assert.equal(edidRefresh(e), 120);
++});
+\ No newline at end of file
+-- 
+2.52.0.windows.1
+

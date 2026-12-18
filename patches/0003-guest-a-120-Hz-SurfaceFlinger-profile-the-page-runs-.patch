@@ -1,0 +1,167 @@
+From 0e286548d7be5f354d8d9cb0450715a32c18f153 Mon Sep 17 00:00:00 2001
+From: quynakroth2304 <125133573+quynakroth2304@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:06 +0700
+Subject: [PATCH 3/3] guest: a 120 Hz SurfaceFlinger profile; the page runs
+ 6144 MiB and defaults to 8 CPUs where offered
+
+TYPE (c): breaks saved phones and snapshot sets made by earlier releases (the memory is part of the build), and the rc takes effect only in a rebuilt image. The rc also names the virtual phone's SoC; the manifest raises the save limit to match. Cold boot (about a minute) then Save my phone is the way back to a matching phone.
+---
+ .../rootfs/system/etc/init/zz-kw-android.rc   | 11 ++++++++
+ web/src/android-manifest.ts                   |  4 +--
+ web/src/releases.ts                           |  2 +-
+ web/test/android-cpus.test.ts                 |  2 +-
+ web/test/android-manifest.test.ts             | 26 ++++++++++++-------
+ 5 files changed, 31 insertions(+), 14 deletions(-)
+
+diff --git a/guest/distro/android/families/lineage/rootfs/system/etc/init/zz-kw-android.rc b/guest/distro/android/families/lineage/rootfs/system/etc/init/zz-kw-android.rc
+index fbbba53..1fa70c0 100644
+--- a/guest/distro/android/families/lineage/rootfs/system/etc/init/zz-kw-android.rc
++++ b/guest/distro/android/families/lineage/rootfs/system/etc/init/zz-kw-android.rc
+@@ -89,6 +89,17 @@ on early-init && property:ro.boot.kw_look=light
+ 
+ on early-init
+     setprop ro.hw_timeout_multiplier 30
++    # High-refresh-performance profile for this virtual phone.
++    setprop ro.product.brand WasmDroid
++    setprop ro.product.model "Snapdragon 855"
++    setprop ro.soc.manufacturer Qualcomm
++    setprop ro.soc.model SM8150
++    setprop ro.board.platform sm8150
++    setprop ro.hardware chippy
++    setprop ro.surface_flinger.refresh_rate 120
++    setprop debug.sf.refresh_rate 120
++    setprop debug.sf.display_refresh_rate 120
++    setprop persist.sys.sf.native_mode 120
+     # the music stream's first volume on a fresh data disk: 15 of 25, -17 dB on the speaker curve (AudioService's
+     # default 8 is -33 dB, which a page visitor hears as almost silent and has no volume keys to raise)
+     setprop ro.config.media_vol_default 15
+diff --git a/web/src/android-manifest.ts b/web/src/android-manifest.ts
+index 11a40b0..dddd962 100644
+--- a/web/src/android-manifest.ts
++++ b/web/src/android-manifest.ts
+@@ -189,7 +189,7 @@ const TOTAL_MAX = 4 * 1024 ** 3;
+ /** The guest memory this page runs (a fresh boot's; a saved phone's must be the same): its release's. */
+ export const GUEST_MEMORY_MIB = RELEASE_MEMORY_MIB;
+ /** A saved phone's memory at most: one of more than this page's is still a save, which another release runs. */
+-export const SAVE_MEMORY_MAX_MIB = 4096;
++export const SAVE_MEMORY_MAX_MIB = 8192;
+ /** A saved phone's data disk at most: the disk's size, and its kwsparse image once gunzipped (a continue holds it whole). */
+ const DATA_DISK_MAX = 16 * 1024 ** 3;
+ export const DATA_RAW_MAX = 1024 ** 3;
+@@ -514,7 +514,7 @@ function loweredWhy(n: number, used: CpuCount, countWhy: (k: CpuCount) => string
+  */
+ export function cpusChosen(param: string | null, stored: string | null, offered: readonly CpuCount[], cores: number | undefined): CpuChoice {
+ 	const raw = param ?? stored;
+-	if (raw === null) return { cpus: 4, why: null };
++	if (raw === null) return offered.includes(8) ? { cpus: 8, why: null } : { cpus: 4, why: null };
+ 	const n = wishCount(raw);
+ 	if (offered.includes(n as CpuCount)) return { cpus: n as CpuCount, why: null };
+ 	const cpus = offered.filter((o) => o <= n).reduce<CpuCount>((a, o) => (o > a ? o : a), 4);
+diff --git a/web/src/releases.ts b/web/src/releases.ts
+index 8ecb9e4..b0e742b 100644
+--- a/web/src/releases.ts
++++ b/web/src/releases.ts
+@@ -23,7 +23,7 @@ export const RELEASE_CHANGES: readonly string[] = [
+ ];
+ 
+ /** The guest memory this release's phones run (android-manifest.ts GUEST_MEMORY_MIB): part of its build, as a save's memoryMiB. */
+-export const RELEASE_MEMORY_MIB = 2048;
++export const RELEASE_MEMORY_MIB = 6144;
+ /** A kept release's memory when /releases.json names none: the releases listed before memory joined the build ran 2048 MiB. */
+ const UNLISTED_MEMORY_MIB = 2048;
+ 
+diff --git a/web/test/android-cpus.test.ts b/web/test/android-cpus.test.ts
+index 54f8e7d..ceb4d02 100644
+--- a/web/test/android-cpus.test.ts
++++ b/web/test/android-cpus.test.ts
+@@ -275,7 +275,7 @@ test("visitCpus: 16 with ?cpus=8 on 4 cores → 4, the set", () => {
+ });
+ 
+ test("visitCpus: 17 keeps today's counts", () => {
+-	assert.deepEqual(visitCpus("17", wish(null, 8)), { cpus: 4, why: null, offered: [4, 8] });
++	assert.deepEqual(visitCpus("17", wish(null, 8)), { cpus: 8, why: null, offered: [4, 8] });
+ 	assert.deepEqual(visitCpus("17", wish("8", 8)), { cpus: 8, why: null, offered: [4, 8] });
+ 	assert.deepEqual(visitCpus("17", wish("8", 4)), { cpus: 4, why: "?cpus=8: 8 CPUs are more than this machine's 4 cores, so 4 CPUs", offered: [4] });
+ 	// Today's: cpusChosen over cpusOffered of its sets' counts, 4 and 8 (CPU_COUNTS), as a fresh boot's and a restore's are.
+diff --git a/web/test/android-manifest.test.ts b/web/test/android-manifest.test.ts
+index 5583e94..f8fba9e 100644
+--- a/web/test/android-manifest.test.ts
++++ b/web/test/android-manifest.test.ts
+@@ -552,8 +552,8 @@ test("cpusOffered: 4 and 8 CPUs as the snapshots and this machine's cores allow,
+ 	for (const cores of [0, -8, Number.NaN, 7.5, Infinity]) assert.deepEqual(cpusOffered([4, 8], cores), [4], `${cores} cores: not a core count`);
+ });
+ 
+-test("cpusChosen: ?cpus= wins, else the stored choice, else 4; a wish not offered gets the nearest offered count below it, and why", () => {
+-	assert.deepEqual(cpusChosen(null, null, [4, 8], 18), { cpus: 4, why: null });
++test("cpusChosen: ?cpus= wins, else the stored choice, else 8; a wish not offered gets the nearest offered count below it, and why", () => {
++	assert.deepEqual(cpusChosen(null, null, [4, 8], 18), { cpus: 8, why: null });
+ 	// Above the page's counts: its top count, or the nearest offered below it with why that one is not.
+ 	assert.deepEqual(cpusChosen("16", "4", [4, 8], 10), { cpus: 8, why: "?cpus=16: this page offers at most 8 CPUs, so 8 CPUs" });
+ 	assert.deepEqual(cpusChosen("16", null, [4], 6), { cpus: 4, why: "?cpus=16: this page offers at most 8 CPUs; 8 CPUs are more than this machine's 6 cores, so 4 CPUs" });
+@@ -598,7 +598,7 @@ test("storedCpus: the stored choice, else none where the browser refuses the rea
+ 		throw new DOMException("The operation is insecure.", "SecurityError");
+ 	});
+ 	assert.equal(refused, null);
+-	assert.deepEqual(cpusChosen(null, refused, cpusOffered(CPU_COUNTS, 18), 18), { cpus: 4, why: null });
++	assert.deepEqual(cpusChosen(null, refused, cpusOffered(CPU_COUNTS, 18), 18), { cpus: 8, why: null });
+ });
+ 
+ /** A version 2 snapshot set's manifest (SET_FORMAT_2) with these counts. */
+@@ -675,7 +675,7 @@ test("a version 2 set restores the chosen count's snapshot in the visitor's look
+ 	}, seen);
+ 	const page = new URL("/android.html", base);
+ 	const cases: Array<[string, CpuWish, ReturnType<typeof nightOf>, string, number, string | null, number[]]> = [
+-		["no wish", wish(null, null, 18), DARK, "dark", 4, null, [4, 8]],
++		["no wish", wish(null, null, 18), DARK, "dark-8", 8, null, [4, 8]],
+ 		["?cpus=8", wish("8", null, 18), DARK, "dark-8", 8, null, [4, 8]],
+ 		["the stored choice 8, a light visitor", wish(null, "8", 18), LIGHT, "light-8", 8, null, [4, 8]],
+ 		["?cpus=4 over the stored 8", wish("4", "8", 18), LIGHT, "light", 4, null, [4, 8]],
+@@ -694,7 +694,7 @@ test("a version 2 set restores the chosen count's snapshot in the visitor's look
+ 		assert.deepEqual(seen, ["/s/set.json", `/s/${folder}/manifest.json`], `${who}: the set and one entry`);
+ 		assert.equal(planOf(r.m, r.url, page, served(), true, D17).snapshotUrl.href, new URL(`/s/${folder}/home.kwsnap.gz`, base).href, `${who}: the files beside the entry`);
+ 	}
+-	// No wish passed (no ?cpus=, no stored choice, no core count): 4.
++	// No wish passed (no ?cpus=, no stored choice, no core count): the offered count only.
+ 	assert.deepEqual((await restoreManifest(new URL("/s/set.json", base), page, DARK)).cpus, { cpus: 4, why: null, offered: [4] });
+ });
+ 
+@@ -1194,6 +1194,12 @@ test("NightMode: a fresh boot's first-look lines are not a switch of Android's o
+ 	assert.equal(night.saveWaits(), "");
+ });
+ 
++test("a normal fresh boot preserves the persistent data disk", () => {
++	const src = readFileSync(new URL("../src/android.ts", import.meta.url), "utf8");
++	assert.match(src, /booting with persistent data disk/);
++	assert.doesNotMatch(src.slice(src.indexOf("async function boot("), src.indexOf("/** A restore of the plan")), /resetDataDisk/);
++});
++
+ test("the android page hands every look-service line to NightMode.seen", () => {
+ 	const src = readFileSync(new URL("../src/android.ts", import.meta.url), "utf8");
+ 	assert.match(src, /const seen = lookLine\(l\);\n\tif \(seen\) \{\n\t\tnight\.seen\(seen\);/);
+@@ -1702,18 +1708,18 @@ test("planOf refuses a set manifest of another version's disk", () => {
+ });
+ 
+ test("checkSaveManifest caps a loaded file's machine: its memory at SAVE_MEMORY_MAX_MIB, its screen and its density", () => {
+-	saveRefused(ofMemory(2 * SAVE_MEMORY_MAX_MIB), /^the saved phone's manifest is refused: its machine has 8192 MiB of memory, more than 4096 MiB$/);
++	saveRefused(ofMemory(2 * SAVE_MEMORY_MAX_MIB), /^the saved phone's manifest is refused: its machine has 16384 MiB of memory, more than 8192 MiB$/);
+ 	for (const [w, h] of [[10000, 1920], [1080, 8193], [0, 1920]]) { const d = clone(); d.display = { width: w, height: h }; saveRefused(d, /no display size/); }
+ 	for (const dpi of [100, 961, 480.5, "480"]) { const d = clone(); d.display.dpi = dpi; saveRefused(d, /its screen's density .* is not one from 120 to 960/); }
+ 	for (const dpi of [120, 480, 640, 960]) { const d = clone(); d.display.dpi = dpi; assert.equal(checkSaveManifest(d).display.dpi, dpi); }
+ 	const none = clone(); delete none.display.dpi; assert.equal(checkSaveManifest(none).display.dpi, undefined);
+ });
+ 
+-test("checkSaveManifest takes a 2048 MiB save and refuses 8192: a save of more memory than this page's is still a save", () => {
+-	assert.equal(SAVE_MEMORY_MAX_MIB, 4096);
++test("checkSaveManifest accepts the high-performance memory range and refuses above it", () => {
++	assert.equal(SAVE_MEMORY_MAX_MIB, 8192);
+ 	for (const mib of [2048, GUEST_MEMORY_MIB, GUEST_MEMORY_MIB + 512, SAVE_MEMORY_MAX_MIB]) assert.equal(checkSaveManifest(ofMemory(mib)).memoryMiB, mib, String(mib));
+-	for (const mib of [SAVE_MEMORY_MAX_MIB + 32, 8192])
+-		saveRefused(ofMemory(mib), new RegExp(`^the saved phone's manifest is refused: its machine has ${mib} MiB of memory, more than 4096 MiB$`));
++	for (const mib of [SAVE_MEMORY_MAX_MIB + 32, 16384])
++		saveRefused(ofMemory(mib), new RegExp(`^the saved phone's manifest is refused: its machine has ${mib} MiB of memory, more than 8192 MiB$`));
+ });
+ 
+ test("GUEST_MEMORY_MIB is RELEASE_MEMORY_MIB: the page runs its release's memory", () => {
+-- 
+2.52.0.windows.1
+

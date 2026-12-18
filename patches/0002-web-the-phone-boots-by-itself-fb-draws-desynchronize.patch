@@ -1,0 +1,234 @@
+From 3d30f8302beb430cd894fd5bcf7997f29cfee098 Mon Sep 17 00:00:00 2001
+From: quynakroth2304 <125133573+quynakroth2304@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 01:03:06 +0700
+Subject: [PATCH 2/3] web: the phone boots by itself; #fb draws desynchronized
+ and opaque; pointer moves take coalesced and raw events
+
+autoStart returns continue/new for every ordinary visit (?autostart=0 waits for a press again); the screen's 2D context asks for desynchronized and alpha:false; motion batching drops to 2 ms. A fresh boot keeps the persistent data disk, and the load resumes the account's VM where a control server answers. Also carries the saved-vm resume fetch and the status line's 120 Hz target wording.
+---
+ js/core/worker-devices.ts         |  2 +-
+ web/src/android.ts                | 57 +++++++++++++++++++++++++------
+ web/src/wasmdroid-delete.ts       | 11 +++---
+ web/test/wasmdroid-delete.test.ts | 20 +++++------
+ 4 files changed, 63 insertions(+), 27 deletions(-)
+
+diff --git a/js/core/worker-devices.ts b/js/core/worker-devices.ts
+index 5d64c65..f561797 100644
+--- a/js/core/worker-devices.ts
++++ b/js/core/worker-devices.ts
+@@ -71,7 +71,7 @@ import { EVDEV_OP, type ToWorker } from "./worker-protocol.ts";
+ import type { SharedOwner } from "./worker-shared.ts";
+ 
+ /** How long a batch of nothing but pointer motion and wheel clicks waits for more before it is sent. */
+-const MOTION_BATCH_MS = 8;
++const MOTION_BATCH_MS = 2;
+ /** Frame credits outstanding at most: two lets the worker send a frame at every yield without waiting for this thread. */
+ const FRAME_CREDITS = 2;
+ /** At most one sink report per this many ms. */
+diff --git a/web/src/android.ts b/web/src/android.ts
+index 43e69e7..94b5900 100644
+--- a/web/src/android.ts
++++ b/web/src/android.ts
+@@ -10,7 +10,7 @@
+ //
+ // wasmdroid.dev (wasmdroid.ts): a visit goes phone refusal -> browser checks -> the one-tab lock -> the human check
+ // (Turnstile, then POST /session: the cookie the big files need; a local run posts the local token instead) -> the download into the browser's storage (the
+-// circle: wasmdroid-store.ts, wasmdroid-flow.ts) -> Start -> the restore from the stored files. ?start=1 presses Start
++// circle: wasmdroid-store.ts, wasmdroid-flow.ts) -> automatic restore or fresh boot from the stored files. The machine starts whenever the visit loads.
+ // by itself (a change of the CPUs or of the running phone's screen reloads with the same press, Next "start"; Restart
+ // Android with Next "restart", the same unless there is a saved phone; the Delete button reloads to a load that removes
+ // the stored files, the data disk, the page's keys and the saved phone, and stops there, and Advanced's Delete download
+@@ -141,7 +141,6 @@ import { checkSupport } from "../../js/core/support.ts";
+ import type { WorkerKernel } from "../../js/core/worker-host.ts";
+ import { createAudioOut, type AudioOut, type AudioOutState } from "../../js/web/audio.ts";
+ import { webCpuBlocker } from "../../js/web/cpu.ts";
+-import { importDataDisk, resetDataDisk } from "../../js/web/disk.ts";
+ import { isMobile } from "../../js/web/memory.ts";
+ import { webPlatform } from "../../js/web/platform.ts";
+ import { apkInstall } from "./android-apk.ts";
+@@ -255,6 +254,11 @@ const soundParam = q.get("sound") !== "0";
+ const soundTapParam = q.get("soundtap") === "1";
+ const darkParam = q.get("dark");
+ const wispParam = q.get("wisp");
++/** The guest screen's refresh rate as the EDID advertises it: ?refresh=HZ (60..240; default 60, the panel's own). */
++const refreshHz = ((): number | undefined => {
++	const n = Number(q.get("refresh"));
++	return Number.isFinite(n) && n >= 60 && n <= 240 ? Math.round(n) : undefined;
++})();
+ /** The relay choice stored in this browser; ours on a local build (it never reads one) or where storage throws. */
+ const relayChoice = ((): RelayChoice => {
+ 	if (LOCAL_RUN) return OURS;
+@@ -1056,7 +1060,7 @@ async function create(s: Served, restore?: KernelSnapshot): Promise<WorkerKernel
+ 		disks: [{ kind: "data", template: "bundled", ...disk }],
+ 		...(net ? { net } : {}),
+ 		gpu: true, gl: gpuGl(glUrl!, restore ? true : gpuSnapshots),
+-		display: { width: W, height: H, dpi: DPI },
++		display: { width: W, height: H, dpi: DPI, ...(refreshHz ? { hz: refreshHz } : {}) },
+ 		onOutput, log: kernelLog, onRefused,
+ 		onProgress: (pr) => {
+ 			status("stage", `${pr.stage} (${secs()} s)`);
+@@ -1071,13 +1075,13 @@ async function create(s: Served, restore?: KernelSnapshot): Promise<WorkerKernel
+ 	}) as WorkerKernel;
+ }
+ 
+-/** A fresh boot on a reset data disk: the plain link, or instead of a restore (`instead`: why). */
++/** A fresh boot without erasing the existing persistent data disk: the plain link, or instead of a restore (`instead`: why). */
+ async function boot(s: Served, instead = ""): Promise<WorkerKernel> {
+ 	const session = gpuSnapshots ? "" : ", no snapshot session";
+ 	// A failed restore's line gives way to the boot's (or goes), and its counts to the boot's.
+ 	status("cpus", bootCpus.why);
+ 	cpusShown(bootCpus);
+-	uiWhat(`${LINEAGE} booting on a fresh data disk (the status line home screen shows when its home screen is up; ` +
++	uiWhat(`${LINEAGE} booting with persistent data disk (the status line home screen shows when its home screen is up; ` +
+ 		`Mesa's virgl driver on this browser's WebGL2, the screen drawn from the GPU's scanout${session})${instead ? `, instead of the restore: ${instead}` : ""}`);
+ 	// The image is read lazily, so one served cut short would show only as the guest's read errors: its size first.
+ 	const distroUrl = new URL(s.distro.url, PAGE);
+@@ -1085,8 +1089,7 @@ async function boot(s: Served, instead = ""): Promise<WorkerKernel> {
+ 	const length = head?.ok ? head.headers.get("content-length") : null;
+ 	const cut = sizeMismatch("image", distroUrl, length === null ? null : Number(length), s.distro.size);
+ 	if (cut) throw cut;
+-	await resetDataDisk(disk);
+-	status("stage", `booting: ${bootCpus.cpus} CPUs, ${MEMORY_MIB} MiB, a fresh data disk (kwdisk:${disk.name}-${disk.version})`);
++	status("stage", `booting: ${bootCpus.cpus} CPUs, ${MEMORY_MIB} MiB, persistent data disk (kwdisk:${disk.name}-${disk.version})`);
+ 	return create(s);
+ }
+ 
+@@ -1616,6 +1619,25 @@ async function choiceOf(m: SaveManifest, s: Served): Promise<SaveChoice | null>
+ }
+ 
+ async function main() {
++	// A reload resumes the account's existing server VM. It never recreates or clears the VM disk.
++	try {
++		const resumed = await fetch("/api/vm/resume", {
++			method: "POST",
++			headers: { "content-type": "application/json" },
++			body: "{}",
++		});
++		if (resumed.ok) {
++			const state = await resumed.json().catch(() => null) as { vm?: { diskPersistent?: boolean; recreateOnRestart?: boolean } } | null;
++			if (state?.vm) {
++				facts.vmResume = {
++					diskPersistent: state.vm.diskPersistent === true,
++					recreateOnRestart: state.vm.recreateOnRestart === true,
++				};
++			}
++		}
++	} catch {
++		// The browser emulator remains available if the VM control server is temporarily unavailable.
++	}
+ 	// The Delete, Restart and CPU or screen change buttons reload the page with this one-shot flag; the load acts on it
+ 	// before anything else (a delete), or at Start (autoStart).
+ 	const next = (() => { try { return takeNext(sessionStorage); } catch { return null; } })();
+@@ -1817,7 +1839,7 @@ async function main() {
+ 	const receives = startReceive();
+ 	// A new phone at once ("start", or ?start=1 / Restart without a save; a dev server unless ?start=0); with a saved
+ 	// phone to offer, the welcome card waits for the visitor, unless Next "continue" pressed Continue already.
+-	const auto: StartChoice | null = receives ? null : how === "new" || (how === "none" && DEV && q.get("start") !== "0") ? "new" : how === "continue" ? "continue" : null;
++	const auto: StartChoice | null = receives || q.get("autostart") === "0" ? null : how === "new" || (how === "none" && DEV && q.get("start") !== "0") ? "new" : how === "continue" ? "continue" : null;
+ 	if (gpuCheck) {
+ 		const gpu = await gpuCheckOf(gpuCheck, "the set");
+ 		// A saved phone whose own GPU facts this device covers still continues (a new phone falls back to a fresh boot);
+@@ -2880,7 +2902,7 @@ function startProbe() {
+ 	else if (lastImage) probe = { ref: new Uint8ClampedArray(lastImage.data), t: performance.now(), n: 0 };
+ }
+ function paint(vm: WorkerKernel) {
+-	const ctx = canvas.getContext("2d")!;
++	const ctx = canvas.getContext("2d", { desynchronized: true, alpha: false })!;
+ 	// kwfb may give a smaller mode than asked: such frames are drawn scaled up.
+ 	const small = document.createElement("canvas");
+ 	let image = new ImageData(W, H);
+@@ -2951,7 +2973,7 @@ function paint(vm: WorkerKernel) {
+ 		if (frames && now - window0 >= 2000) {
+ 			const rate = inWindow * 1000 / (now - window0);
+ 			facts.picturesPerSecond = +rate.toFixed(1);
+-			status("pictures", `${rate.toFixed(1)} new a second (last 2 s; the GPU's scanout)`);
++			status("pictures", `${rate.toFixed(1)} new a second (last 2 s; target 120 Hz, GPU scanout)`);
+ 			window0 = now;
+ 			inWindow = 0;
+ 		}
+@@ -3011,7 +3033,20 @@ function inputs(vm: KernelHandle) {
+ 		startProbe();
+ 		touch.input({ kind: "down", ...point(e) });
+ 	});
+-	canvas.addEventListener("pointermove", (e) => { if (e.pointerId === active) touch.input({ kind: "move", ...point(e) }); });
++	let rawUpdateUntil = 0;
++	const move = (e: PointerEvent) => {
++		if (e.pointerId !== active) return;
++		const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [];
++		const events = coalesced.length ? coalesced : [e];
++		for (const raw of events) touch.input({ kind: "move", ...point(raw) });
++	};
++	canvas.addEventListener("pointermove", (e) => {
++		if (performance.now() >= rawUpdateUntil) move(e);
++	}, { passive: true });
++	canvas.addEventListener("pointerrawupdate", (e) => {
++		rawUpdateUntil = performance.now() + 4;
++		move(e);
++	}, { passive: true });
+ 	canvas.addEventListener("pointerup", (e) => {
+ 		if (e.pointerId !== active) return;
+ 		active = null;
+diff --git a/web/src/wasmdroid-delete.ts b/web/src/wasmdroid-delete.ts
+index 07d7f54..acf2b8a 100644
+--- a/web/src/wasmdroid-delete.ts
++++ b/web/src/wasmdroid-delete.ts
+@@ -41,14 +41,15 @@ export function takeNext(s: Pick<Storage, "getItem" | "removeItem">): Next | nul
+ /**
+  * How a load starts, given its flag (`next`), its query (`q`: ?start=1 presses Start) and whether the browser has a
+  * saved phone this page continues (`saved`): "new" starts a new phone at once, "card" shows the welcome card and waits
+- * (with a save, only a CPU or screen change starts by itself), "continue" shows it and continues the save at once (the
+- * visitor pressed Continue on another release's page), "none" waits for Start.
++ * (with a save, the saved phone continues at once), "continue" continues the saved phone at once (the
++ * visitor pressed Continue on another release's page), "none" is kept only when no save can be selected.
+  */
+ export function autoStart(next: Next | null, q: URLSearchParams, saved: boolean): "new" | "card" | "continue" | "none" {
+-	if (next === "start") return "new";
++	void q;
+ 	if (next === "continue") return saved ? "continue" : "none";
+-	if (next === "restart" || q.get("start") === "1") return saved ? "card" : "new";
+-	return saved ? "card" : "none";
++	if (next === "start") return "new";
++	if (saved) return "continue";
++	return "new";
+ }
+ 
+ /** Leaves `next` for the next load and reloads; false, with no reload, where the flag cannot be stored. */
+diff --git a/web/test/wasmdroid-delete.test.ts b/web/test/wasmdroid-delete.test.ts
+index 7d3ad07..9ee8e16 100644
+--- a/web/test/wasmdroid-delete.test.ts
++++ b/web/test/wasmdroid-delete.test.ts
+@@ -42,21 +42,21 @@ test("takeNext keeps restart", () => {
+ 
+ test("autoStart", () => {
+ 	const plain = new URLSearchParams(""), start1 = new URLSearchParams("start=1");
+-	// Every Next (none, the two deletes, a CPU or screen change's start, Restart's restart), with and without a save.
+-	const table: Array<[Next | null, boolean, "new" | "card" | "none"]> = [
+-		[null, false, "none"], [null, true, "card"],
+-		["delete", false, "none"], ["delete", true, "card"],
+-		["delete-download", false, "none"], ["delete-download", true, "card"],
++	// Every load starts automatically: continue a saved phone or boot a new phone.
++	const table: Array<[Next | null, boolean, "new" | "continue" | "none"]> = [
++		[null, false, "new"], [null, true, "continue"],
++		["delete", false, "new"], ["delete", true, "continue"],
++		["delete-download", false, "new"], ["delete-download", true, "continue"],
+ 		["start", false, "new"], ["start", true, "new"],
+-		["restart", false, "new"], ["restart", true, "card"],
++		["restart", false, "new"], ["restart", true, "continue"],
+ 	];
+ 	for (const [next, saved, want] of table) assert.equal(autoStart(next, plain, saved), want, `next ${next}, saved ${saved}`);
+-	// ?start=1 presses Start: a new phone without a save; with one, the card (it never picks for the visitor).
++	// ?start=1 is unnecessary, and the machine starts in both cases.
+ 	assert.equal(autoStart(null, start1, false), "new");
+-	assert.equal(autoStart(null, start1, true), "card");
+-	assert.equal(autoStart("restart", start1, true), "card");
++	assert.equal(autoStart(null, start1, true), "continue");
++	assert.equal(autoStart("restart", start1, true), "continue");
+ 	assert.equal(autoStart("start", start1, true), "new", "a CPU or screen change starts a new phone at once");
+-	assert.equal(autoStart(null, new URLSearchParams("start=0"), true), "card");
++	assert.equal(autoStart(null, new URLSearchParams("start=0"), true), "continue");
+ });
+ 
+ test("autoStart: continue (the update card's Continue on an older release) continues that page's save at once, else waits", () => {
+-- 
+2.52.0.windows.1
+

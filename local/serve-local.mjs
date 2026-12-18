@@ -243,9 +243,16 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 
 	const VM_API_URL = (process.env.VM_API_URL || "").replace(/\/+$/, "");
 	const VM_API_TOKEN = process.env.VM_API_TOKEN || "";
+	const VM_PROFILE = {
+		cpus: Number(process.env.VM_CPUS || 8),
+		memoryMiB: Number(process.env.VM_MEMORY_MIB || 6144),
+		fps: Number(process.env.VM_FPS || 120),
+		soc: process.env.VM_SOC || "Qualcomm Snapdragon 855 (SM8150)",
+		gpu: process.env.VM_GPU || "Hardware accelerated",
+	};
 
 	async function remoteVm(uid, action = "status") {
-		if (!VM_API_URL) return { status: "not-configured", uptimeSupported: true };
+		if (!VM_API_URL) return { status: "not-configured", uptimeSupported: true, profile: VM_PROFILE };
 		const suffix = action === "status" ? "" : `/${action}`;
 		const method = action === "status" ? "GET" : "POST";
 		try {
@@ -256,7 +263,12 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 					...(VM_API_TOKEN ? { authorization: `Bearer ${VM_API_TOKEN}` } : {}),
 					...(method === "POST" ? { "content-type": "application/json" } : {}),
 				},
-				...(method === "POST" ? { body: JSON.stringify({ accountId: uid }) } : {}),
+					...(method === "POST" ? { body: JSON.stringify({
+						accountId: uid,
+						profile: VM_PROFILE,
+						preserveDisk: true,
+						recreate: action === "restart" ? false : action === "start" ? false : undefined,
+					}) } : {}),
 			});
 			const body = await response.json().catch(() => ({}));
 			if (!response.ok) return { status: "error", error: body.error || `VM API returned ${response.status}`, uptimeSupported: true };
@@ -265,6 +277,7 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 				instanceId: body.instanceId || uid,
 				startedAt: body.startedAt,
 				uptimeSupported: true,
+				profile: { ...VM_PROFILE, ...(body.profile || {}) },
 			};
 		} catch (error) {
 			return { status: "offline", error: error?.message || "VM API unreachable", uptimeSupported: true };
@@ -276,7 +289,12 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 		const user = Object.values(data.users).find((candidate) => candidate.id === uid);
 		if (!user) return null;
 		const vm = await remoteVm(uid, "status");
-		user.vm = { ...vm, startedAt: vm.startedAt || user.vm?.startedAt };
+		user.vm = {
+			...vm,
+			startedAt: vm.startedAt || user.vm?.startedAt,
+			diskPersistent: true,
+			recreateOnRestart: false,
+		};
 		writeAccounts(data);
 		return user.vm;
 	}
@@ -286,9 +304,32 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 		const user = Object.values(data.users).find((candidate) => candidate.id === uid);
 		if (!user) return null;
 		const vm = await remoteVm(uid, "start");
-		user.vm = { ...vm, startedAt: vm.startedAt || user.vm?.startedAt || new Date().toISOString() };
+		user.vm = {
+			...vm,
+			startedAt: vm.startedAt || user.vm?.startedAt || new Date().toISOString(),
+			diskPersistent: true,
+			recreateOnRestart: false,
+		};
 		writeAccounts(data);
 		return user.vm;
+	}
+
+	async function ensureVmRunning(uid) {
+		const data = readAccounts();
+		const user = Object.values(data.users).find((candidate) => candidate.id === uid);
+		if (!user) return null;
+		const status = await remoteVm(uid, "status");
+		if (status.status === "running" || status.status === "starting" || status.status === "pending") {
+			user.vm = {
+				...status,
+				startedAt: status.startedAt || user.vm?.startedAt || new Date().toISOString(),
+				diskPersistent: true,
+				recreateOnRestart: false,
+			};
+			writeAccounts(data);
+			return user.vm;
+		}
+		return startVm(uid);
 	}
 
 	async function readJson(req) {
@@ -309,7 +350,7 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 <body><main><h1>Tài khoản WasmDroid</h1><div class="tabs"><button id="loginTab" type="button">Đăng nhập</button><button id="registerTab" type="button">Tạo tài khoản</button></div>
 <form id="login"><input name="email" type="email" required placeholder="Email"><input name="password" type="password" minlength="8" required placeholder="Mật khẩu"><button>Đăng nhập</button></form>
 <form id="register"><input name="email" type="email" required placeholder="Email"><input name="password" type="password" minlength="8" required placeholder="Mật khẩu (tối thiểu 8 ký tự)"><button>Tạo tài khoản</button></form><div id="error" class="error"></div></main>
-<script>const $=s=>document.querySelector(s),show=id=>{$('#login').style.display=id==='login'?'grid':'none';$('#register').style.display=id==='register'?'grid':'none';$('#error').textContent=''};$('#loginTab').onclick=()=>show('login');$('#registerTab').onclick=()=>show('register');for(const id of ['login','register'])$('#'+id).addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.currentTarget),body={email:String(f.get('email')).trim().toLowerCase(),password:String(f.get('password'))};const r=await fetch('/api/account/'+id,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));if(!r.ok)$('#error').textContent=j.error||'Không thể hoàn tất';else location.replace(new URLSearchParams(location.search).get('next')||'/android.html')});</script></body></html>`;
+<script>const $=s=>document.querySelector(s),show=id=>{$('#login').style.display=id==='login'?'grid':'none';$('#register').style.display=id==='register'?'grid':'none';$('#error').textContent=''};$('#loginTab').onclick=()=>show('login');$('#registerTab').onclick=()=>show('register');for(const id of ['login','register'])$('#'+id).addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.currentTarget),body={email:String(f.get('email')).trim().toLowerCase(),password:String(f.get('password'))};const r=await fetch('/api/account/'+id,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});const j=await r.json().catch(()=>({}));if(!r.ok)$('#error').textContent=j.error||'Không thể hoàn tất';else{await fetch('/api/vm/resume',{method:'POST'}).catch(()=>{});location.replace(new URLSearchParams(location.search).get('next')||'/android.html')}});</script></body></html>`;
 	}
 
 	async function accountApi(req, res, pathname) {
@@ -328,11 +369,11 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 				email,
 				passwordHash: passwordHash(password),
 				createdAt: now,
-				vm: { status: "running", startedAt: now, uptimeSupported: true },
+				vm: { status: "running", startedAt: now, uptimeSupported: true, diskPersistent: true, recreateOnRestart: false, profile: VM_PROFILE },
 			};
 			data.users[email] = user;
 			writeAccounts(data);
-			user.vm = await startVm(user.id) || user.vm;
+			user.vm = await ensureVmRunning(user.id) || user.vm;
 			reply(res, 200, JSON.stringify({ ok: true, user: { id: user.id, email: user.email, vm: user.vm } }), "application/json", {
 				"set-cookie": accountCookie(user.id),
 			});
@@ -346,7 +387,7 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 			const data = readAccounts();
 			const user = data.users[email];
 			if (!user || !passwordMatches(password, user.passwordHash)) return reply(res, 401, '{"error":"Email hoặc mật khẩu không đúng"}', "application/json");
-			user.vm = await startVm(user.id) || user.vm;
+			user.vm = await ensureVmRunning(user.id) || user.vm;
 			writeAccounts(data);
 			reply(res, 200, JSON.stringify({ ok: true, user: { id: user.id, email: user.email, vm: user.vm } }), "application/json", {
 				"set-cookie": accountCookie(user.id),
@@ -372,12 +413,12 @@ export function serveLocal({ site, sets, image, port = 8497, bucket, relayLog, h
 				: { ok: true, vm: user.vm }), "application/json");
 			return;
 		}
-		if (pathname === "/api/vm/start" || pathname === "/api/vm/stop" || pathname === "/api/vm/restart") {
+		if (pathname === "/api/vm/start" || pathname === "/api/vm/stop" || pathname === "/api/vm/restart" || pathname === "/api/vm/resume") {
 			if (req.method !== "POST") return reply(res, 405, '{"error":"POST only"}', "application/json");
 			const uid = accountId(req);
 			if (!uid) return reply(res, 401, '{"error":"Chưa đăng nhập"}', "application/json");
 			const action = pathname.slice(pathname.lastIndexOf("/") + 1);
-			let vm = action === "start" ? await startVm(uid) : await remoteVm(uid, action);
+			let vm = action === "resume" ? await ensureVmRunning(uid) : action === "start" ? await startVm(uid) : await remoteVm(uid, action);
 			if (!vm) return reply(res, 404, '{"error":"Không tìm thấy tài khoản"}', "application/json");
 			if (action !== "start") {
 				const data = readAccounts();

@@ -16,6 +16,14 @@ services:
         sync: false
       - key: VM_API_TOKEN
         sync: false
+      - key: VM_CPUS
+        value: "8"
+      - key: VM_MEMORY_MIB
+        value: "6144"
+      - key: VM_FPS
+        value: "120"
+      - key: VM_SOC
+        value: "Qualcomm Snapdragon 855 (SM8150)"
     disk:
       name: wasmdroid-data
       mountPath: /app/local-data
